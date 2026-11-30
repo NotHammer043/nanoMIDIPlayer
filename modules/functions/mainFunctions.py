@@ -321,22 +321,69 @@ def tabBind(tab):
             midiPlayerFunctions.unbindControls()
             drumsMacroFunctions.unbindControls()
 
+_TK_KEYSYM_MAP = {
+    "return": "enter",
+    "kp_enter": "enter",
+    "backspace": "backspace",
+    "tab": "tab",
+    "space": "space",
+    "prior": "page up",
+    "next": "page down",
+    "minus": "-",
+    "equal": "=",
+    "bracketleft": "[",
+    "bracketright": "]",
+    "semicolon": ";",
+    "apostrophe": "'",
+    "comma": ",",
+    "period": ".",
+    "slash": "/",
+    "backslash": "\\",
+    "grave": "`",
+    "shift_l": "shift",
+    "shift_r": "shift",
+    "control_l": "ctrl",
+    "control_r": "ctrl",
+    "alt_l": "alt",
+    "alt_r": "alt",
+    "kp_add": "+",
+    "kp_subtract": "-",
+    "kp_multiply": "*",
+    "kp_divide": "/",
+}
+
+def _normalizeTkKeysym(event):
+    keysym = (getattr(event, "keysym", "") or "").lower()
+    if not keysym or keysym == "??":
+        char = (getattr(event, "char", "") or "").strip().lower()
+        return char
+    if keysym == "escape":
+        return "esc"
+    if keysym in _TK_KEYSYM_MAP:
+        return _TK_KEYSYM_MAP[keysym]
+    if keysym.startswith("kp_") and len(keysym) == 4 and keysym[3].isdigit():
+        return keysym[3]
+    return keysym
+
 def setHotkey(keyType):
     logger.info(f"setHotkey: {keyType}")
     from modules.functions import midiPlayerFunctions
     from modules.functions import drumsMacroFunctions
     global hotkeyButtonActive, hotkeyHook
 
-    if osName == "Windows" and hotkeyHook is not None:
+    app = getApp()
+    if app is None:
+        return
+
+    # Cancel any previous pending capture cleanly
+    if hotkeyHook is not None:
         try:
-            keyboard.unhook(hotkeyHook)
+            app.unbind("<KeyPress>", hotkeyHook)
         except Exception:
             pass
         hotkeyHook = None
 
     hotkeyButtonActive = keyType
-    handled = {"done": False}
-    captureLock = threading.Lock()
 
     buttons = {
         'play': [MidiPlayerTab.playHotkeyButton, DrumsMacroTab.playHotkeyButton, SettingsTab.playHotkeyButton],
@@ -404,74 +451,28 @@ def setHotkey(keyType):
         hotkeyButtonActive = None
         resetButtons()
 
-        app = getApp()
-        if app:
-            if app.currentPage == 0:
-                midiPlayerFunctions.bindControls()
-            elif app.currentPage == 1:
-                drumsMacroFunctions.bindControls()
+        if app.currentPage == 0:
+            midiPlayerFunctions.bindControls()
+        elif app.currentPage == 1:
+            drumsMacroFunctions.bindControls()
 
-    def handleCapturedKey(keyName):
-        global hotkeyButtonActive, hotkeyHook
-        with captureLock:
-            if handled["done"] or not hotkeyButtonActive:
-                return
-            handled["done"] = True
-            hookToRemove = hotkeyHook
-            hotkeyHook = None
-            hotkeyButtonActive = None
-
-        if osName == "Windows" and hookToRemove is not None:
+    def onTkKeyPress(event):
+        global hotkeyHook
+        if not hotkeyButtonActive:
+            return
+        bindId = hotkeyHook
+        hotkeyHook = None
+        if bindId is not None:
             try:
-                keyboard.unhook(hookToRemove)
+                app.unbind("<KeyPress>", bindId)
             except Exception:
                 pass
-        else:
-            activeHotkeys.clear()
+        keyName = _normalizeTkKeysym(event)
+        finishHotkey(keyName)
+        return "break"
 
-        app = getApp()
-        if app:
-            app.after(0, lambda k=keyName: finishHotkey(k))
-        else:
-            finishHotkey(keyName)
-
-    def onKeyPressWindows(event):
-        if event and getattr(event, "name", None):
-            handleCapturedKey(event.name)
-
-    def onKeyPressShared(keyName):
-        handleCapturedKey(keyName.lower())
-
-    if osName == "Windows":
-        hotkeyHook = keyboard.on_press(onKeyPressWindows)
-    else:
-        activeHotkeys.clear()
-        supportedKeys = [
-            "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "F13", "F14", "F15",
-            "1", "2", "3", "4", "5", "6", "7", "8", "9", "0",
-
-            "-", "=", "BACKSPACE", "`", "TAB", "[", "]", "ENTER", ";", "'", "\\", ",", ".", "/", 
-            "LEFT SHIFT", "RIGHT SHIFT", "LEFT CTRL", "RIGHT CTRL", "CMD", 
-            "LEFT ALT", "RIGHT ALT", "INSERT", "HOME", "PAGE_UP", "DELETE", "END", "PAGE_DOWN",
-
-            "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P",
-            "A", "S", "D", "F", "G", "H", "J", "K", "L",
-            "Z", "X", "C", "V", "B", "N", "M",
-
-            "NUMPAD1", "NUMPAD2", "NUMPAD3", "NUMPAD4", "NUMPAD5", 
-            "NUMPAD6", "NUMPAD7", "NUMPAD8", "NUMPAD9",
-            "NUMPAD*", "NUMPAD/", "NUMPAD.", "NUMPAD+", "NUMPAD-",
-
-            "LEFT", "DOWN", "UP", "RIGHT",
-
-            "CAPSLOCK",
-            "NUMLOCK",
-            "SCROLLLOCK",
-        ]
-
-        for key in supportedKeys:
-            activeHotkeys[key] = lambda k=key: onKeyPressShared(k)
-        startGlobalListener()
+    app.focus_force()
+    hotkeyHook = app.bind("<KeyPress>", onTkKeyPress)
 
 def refreshOutputDevices():
     logger.debug("refreshOutputDevices")

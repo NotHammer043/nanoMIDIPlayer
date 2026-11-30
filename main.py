@@ -122,8 +122,8 @@ class App(ctk.CTk):
 
         # WINDOW PROPERTIES
         self.title("nanoMIDIPlayer")
-        self.geometry("760x640")
-        self.minsize(640, 560)
+        self.geometry("760x660")
+        self.minsize(680, 620)
         self.resizable(True, True)
 
         if osName == "Windows":

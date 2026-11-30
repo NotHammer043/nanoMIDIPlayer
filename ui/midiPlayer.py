@@ -407,8 +407,8 @@ class MidiPlayerTab(ctk.CTkFrame):
         )
         self.midiFrame.grid(row=0, column=0, sticky="nsew")
         self.midiFrame.grid_columnconfigure(0, weight=1)
-        self.midiFrame.grid_rowconfigure(1, weight=1)  # MIDI Library expands
-        self.midiFrame.grid_rowconfigure(2, weight=1)  # Toggles + Console expand
+        self.midiFrame.grid_rowconfigure(1, weight=1)  # Only MIDI Library expands vertically
+        self.midiFrame.grid_rowconfigure(2, weight=0)  # Keep toggles + console compact and aligned
 
         # --- SECTION 0: MIDI OUTPUT DEVICE ---
         outputSection = ctk.CTkFrame(self.midiFrame, fg_color="transparent")
