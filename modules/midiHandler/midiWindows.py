@@ -1,4 +1,4 @@
-import re
+import bisect
 import keyboard
 import mido
 import os
@@ -10,26 +10,44 @@ from pynput import keyboard as pynputKeyboard
 from modules.functions import mainFunctions
 from modules import configuration
 
+SHIFT_SYMBOLS = frozenset("!@$%^*(")
+BLOCKED_KEYS = frozenset({f"f{i}" for i in range(1, 13)} | {"tab", "backspace", "esc"})
+
+stateLock = threading.RLock()
 pressedKeys = set()
 heldKeys = set()
 activeTransposedNotes = {}
 noteToKeyMap = {}  # Maps MIDI note -> set of keyboard keys it owns
 
+_velocityCacheKey = None
+_velocityThresholds = []
+_velocityValues = []
+
+_pynputController = None
+
 log = mainFunctions.log
+
+def _getPynputController():
+    global _pynputController
+    if _pynputController is None:
+        _pynputController = pynputKeyboard.Controller()
+    return _pynputController
 
 def logKeys(action, key):
     if isinstance(key, pynputKeyboard.Key):
         keyName = key.name if key.name else str(key)
     else:
         keyName = str(key)
-    if action == "press":
-        pressedKeys.add(keyName)
-    elif action == "release" and keyName in pressedKeys:
-        pressedKeys.remove(keyName)
-    if pressedKeys:
-        log(f"{action}: {'+'.join(sorted(pressedKeys))}")
-    else:
-        log(f"{action}: {keyName}")
+    with stateLock:
+        if action == "press":
+            pressedKeys.add(keyName)
+        elif action == "release":
+            pressedKeys.discard(keyName)
+        if pressedKeys:
+            msg = f"{action}: {'+'.join(sorted(pressedKeys))}"
+        else:
+            msg = f"{action}: {keyName}"
+    log(msg)
 
 specialKeyMap = {
     "shift": pynputKeyboard.Key.shift,
@@ -38,63 +56,66 @@ specialKeyMap = {
     "space": pynputKeyboard.Key.space
 }
 
-if configuration.configData["midiPlayer"]["inputModule"] == "keyboard":
-    def press(key):
-        keyboard.press(key)
-        logKeys("press", key)
-    def release(key):
-        keyboard.release(key)
-        logKeys("release", key)
+def translateKey(key):
+    keyLower = key.lower() if isinstance(key, str) else key
+    if isinstance(keyLower, str) and keyLower in specialKeyMap:
+        return specialKeyMap[keyLower]
+    elif isinstance(keyLower, str) and len(keyLower) == 1:
+        return keyLower
+    elif isinstance(key, pynputKeyboard.Key):
+        return key
+    else:
+        raise ValueError(f"Unsupported key for pynput: {key}")
 
-elif configuration.configData["midiPlayer"]["inputModule"] == "pynput":
-    pynputController = pynputKeyboard.Controller()
-    blockedKeys = {f"f{i}" for i in range(1, 13)} | {"tab", "backspace", "esc"}
-
-    def translateKey(key):
-        keyLower = key.lower() if isinstance(key, str) else key
-        if isinstance(keyLower, str) and keyLower in specialKeyMap:
-            return specialKeyMap[keyLower]
-        elif isinstance(keyLower, str) and len(keyLower) == 1:
-            return keyLower
-        elif isinstance(key, pynputKeyboard.Key):
-            return key
-        else:
-            raise ValueError(f"Unsupported key for pynput: {key}")
-
-    def isBlockedKey(keyObj):
-        if isinstance(keyObj, str):
-            return keyObj.lower() in blockedKeys
-        if isinstance(keyObj, pynputKeyboard.Key):
-            name = getattr(keyObj, "name", None)
-            if isinstance(name, str) and name.lower() in blockedKeys:
-                return True
-            s = str(keyObj).lower()
-            if s.startswith("key.f") and any(s.startswith(f"key.f{i}") for i in range(1, 13)):
-                return True
-            return False
+def isBlockedKey(keyObj):
+    if isinstance(keyObj, str):
+        return keyObj.lower() in BLOCKED_KEYS
+    if isinstance(keyObj, pynputKeyboard.Key):
+        name = getattr(keyObj, "name", None)
+        if isinstance(name, str) and name.lower() in BLOCKED_KEYS:
+            return True
+        s = str(keyObj).lower()
+        if s.startswith("key.f") and any(s.startswith(f"key.f{i}") for i in range(1, 13)):
+            return True
         return False
+    return False
 
-    def press(key):
+def press(key):
+    inputModule = configuration.configData["midiPlayer"]["inputModule"]
+    if inputModule == "pynput":
         keyObj = translateKey(key)
         if isBlockedKey(keyObj):
             return
-        pynputController.press(keyObj)
+        _getPynputController().press(keyObj)
+        with stateLock:
+            heldKeys.add(keyObj)
         logKeys("press", keyObj)
-        heldKeys.add(keyObj)
+    else:
+        keyboard.press(key)
+        with stateLock:
+            heldKeys.add(key)
+        logKeys("press", key)
 
-    def release(key):
+def release(key):
+    inputModule = configuration.configData["midiPlayer"]["inputModule"]
+    if inputModule == "pynput":
         keyObj = translateKey(key)
         if isBlockedKey(keyObj):
             return
-        pynputController.release(keyObj)
+        _getPynputController().release(keyObj)
+        with stateLock:
+            heldKeys.discard(keyObj)
         logKeys("release", keyObj)
-        if keyObj in heldKeys:
-            heldKeys.remove(keyObj)
+    else:
+        keyboard.release(key)
+        with stateLock:
+            heldKeys.discard(key)
+        logKeys("release", key)
 
 stopEvent = threading.Event()
 clockThreadRef = None
 keyboardHandlers = []
-timerList = []
+timerList = set()
 
 closeThread = False
 paused = False
@@ -107,67 +128,75 @@ def getPianoFingerLimit():
     return int(configuration.configData.get("midiPlayer", {}).get("fingerLimit", 11))
 
 def findVelocityKey(velocity):
+    global _velocityCacheKey, _velocityThresholds, _velocityValues
     velocityMap = configuration.configData["midiPlayer"]["pianoMap"]["velocityMap"]
-    thresholds = sorted(int(k) for k in velocityMap.keys())
-    minimum = 0
-    maximum = len(thresholds) - 1
-    index = 0
-    while minimum <= maximum:
-        index = (minimum + maximum) // 2
-        if index == 0 or index == len(thresholds) - 1:
-            break
-        if thresholds[index] < velocity:
-            minimum = index + 1
-        else:
-            maximum = index - 1
-    return velocityMap[str(thresholds[index])]
+    cacheKey = tuple(velocityMap.items())
+    if cacheKey != _velocityCacheKey:
+        pairs = sorted((int(k), v) for k, v in velocityMap.items())
+        _velocityThresholds = [p[0] for p in pairs]
+        _velocityValues = [p[1] for p in pairs]
+        _velocityCacheKey = cacheKey
+
+    if not _velocityThresholds:
+        return "1"
+
+    idx = bisect.bisect_left(_velocityThresholds, velocity)
+    if idx == 0:
+        return _velocityValues[0]
+    if idx >= len(_velocityThresholds):
+        return _velocityValues[-1]
+    before = _velocityThresholds[idx - 1]
+    after = _velocityThresholds[idx]
+    if (after - velocity) < (velocity - before):
+        return _velocityValues[idx]
+    return _velocityValues[idx - 1]
 
 def pressAndMaybeRelease(key):
     global heldNoteCount
     limit = getPianoFingerLimit()
-    if limit <= 10 and heldNoteCount >= limit:
-        log(f"Finger limit ({limit}) reached, skipping note")
-        return
-    heldNoteCount += 1
+    with stateLock:
+        if limit <= 10 and heldNoteCount >= limit:
+            log(f"Finger limit ({limit}) reached, skipping note")
+            return
+        heldNoteCount += 1
+
     press(key)
-    if configuration.configData["midiPlayer"]["customHoldLength"]["enabled"]:
+    customHold = configuration.configData["midiPlayer"]["customHoldLength"]
+    if customHold["enabled"]:
+        t = None
         def _timerRelease():
             global heldNoteCount
             release(key)
-            heldNoteCount = max(0, heldNoteCount - 1)
-        t = threading.Timer(configuration.configData["midiPlayer"]["customHoldLength"]["noteLength"], _timerRelease)
-        timerList.append(t)
+            with stateLock:
+                heldNoteCount = max(0, heldNoteCount - 1)
+                if t is not None:
+                    timerList.discard(t)
+        t = threading.Timer(customHold["noteLength"], _timerRelease)
+        with stateLock:
+            timerList.add(t)
         t.start()
 
 def simulateKey(msgType, note, velocity):
-    note = note + configuration.configData["midiPlayer"].get("pitchOffset", 0) + configuration.configData["midiPlayer"].get("transposeOffset", 0)
-    allow88 = configuration.configData["midiPlayer"]["88Keys"]
+    global heldNoteCount
+    midiCfg = configuration.configData["midiPlayer"]
+    note = note + midiCfg.get("pitchOffset", 0) + midiCfg.get("transposeOffset", 0)
+    allow88 = midiCfg["88Keys"]
 
-    letterNoteMap = configuration.configData["midiPlayer"]["pianoMap"]["61keyMap"]
-    lowNotes = configuration.configData["midiPlayer"]["pianoMap"]["88keyMap"]["lowNotes"]
-    highNotes = configuration.configData["midiPlayer"]["pianoMap"]["88keyMap"]["highNotes"]
+    pianoMap = midiCfg["pianoMap"]
+    letterNoteMap = pianoMap["61keyMap"]
+    noteStr = str(note)
 
-    if not allow88:
-        if str(note) not in letterNoteMap:
-            log(f"out of range: {note}")
-            return
-    else:
-        if str(note) not in letterNoteMap and str(note) not in lowNotes and str(note) not in highNotes:
-            log(f"out of range: {note}")
-            return
+    key = letterNoteMap.get(noteStr)
+    if key is None and allow88:
+        map88 = pianoMap["88keyMap"]
+        key = map88["lowNotes"].get(noteStr) or map88["highNotes"].get(noteStr)
 
-    if str(note) in letterNoteMap:
-        key = letterNoteMap[str(note)]
-    elif allow88 and str(note) in lowNotes:
-        key = lowNotes[str(note)]
-    elif allow88 and str(note) in highNotes:
-        key = highNotes[str(note)]
-    else:
+    if key is None:
         log(f"out of range: {note}")
         return
 
     if msgType == "note_on":
-        if configuration.configData["midiPlayer"]["velocity"]:
+        if midiCfg["velocity"]:
             velocityKey = findVelocityKey(velocity)
             press("alt")
             press(velocityKey)
@@ -175,56 +204,59 @@ def simulateKey(msgType, note, velocity):
             release("alt")
 
         if 36 <= note <= 96:
-            if configuration.configData["midiPlayer"]["noDoubles"]:
-                # Determine the base key this note would use
-                baseKey = key.lower() if not re.search("[!@$%^*(]", key) else letterNoteMap[str(note - 1)]
-                
-                # Find which note currently owns this key and revoke ownership
-                for otherNote, keys in list(noteToKeyMap.items()):
-                    if baseKey in keys:
-                        keys.discard(baseKey)
-                        # Actually release the key
-                        release(baseKey)
-                        if not keys:
-                            del noteToKeyMap[otherNote]
-                        break
-            
-            # Press the new key(s) and record ownership
-            pressedKeys = set()
-            if re.search("[!@$%^*(]", key):
+            isShiftSymbol = key in SHIFT_SYMBOLS
+            if midiCfg["noDoubles"]:
+                baseKey = letterNoteMap[str(note - 1)] if isShiftSymbol else key.lower()
+                toRelease = []
+                with stateLock:
+                    for otherNote, keys in list(noteToKeyMap.items()):
+                        if baseKey in keys:
+                            keys.discard(baseKey)
+                            toRelease.append(baseKey)
+                            if not keys:
+                                del noteToKeyMap[otherNote]
+                            break
+                for k in toRelease:
+                    release(k)
+
+            notePressedKeys = set()
+            if isShiftSymbol:
+                baseKey = letterNoteMap[str(note - 1)]
                 press("shift")
-                pressAndMaybeRelease(letterNoteMap[str(note - 1)])
+                pressAndMaybeRelease(baseKey)
                 release("shift")
-                pressedKeys.add(letterNoteMap[str(note - 1)])
+                notePressedKeys.add(baseKey)
             elif key.isupper():
+                lowerKey = key.lower()
                 press("shift")
-                pressAndMaybeRelease(key.lower())
+                pressAndMaybeRelease(lowerKey)
                 release("shift")
-                pressedKeys.add(key.lower())
+                notePressedKeys.add(lowerKey)
             else:
                 pressAndMaybeRelease(key)
-                pressedKeys.add(key)
-            
-            # Record ownership
-            if pressedKeys:
-                noteToKeyMap[note] = pressedKeys
+                notePressedKeys.add(key)
+
+            if notePressedKeys:
+                with stateLock:
+                    noteToKeyMap[note] = notePressedKeys
         else:
-            release(key.lower())
+            lowerKey = key.lower()
+            release(lowerKey)
             press("ctrl")
-            pressAndMaybeRelease(key.lower())
+            pressAndMaybeRelease(lowerKey)
             release("ctrl")
 
     elif msgType == "note_off":
-        global heldNoteCount
         if 36 <= note <= 96:
-            # Only release keys this note owns
-            if note in noteToKeyMap:
-                for k in noteToKeyMap[note]:
+            with stateLock:
+                owned = noteToKeyMap.pop(note, None)
+            if owned:
+                for k in owned:
                     release(k)
-                del noteToKeyMap[note]
         else:
             release(key.lower())
-        heldNoteCount = max(0, heldNoteCount - 1)
+        with stateLock:
+            heldNoteCount = max(0, heldNoteCount - 1)
 
 def parseMidi(message):
     global sustainActive
@@ -413,18 +445,23 @@ def stopPlayback():
     
     stopEvent.set()
     closeThread = True
-    heldNoteCount = 0
-    for key in list(heldKeys):
+    with stateLock:
+        heldNoteCount = 0
+        keysToRelease = list(heldKeys)
+        timersToCancel = list(timerList)
+        timerList.clear()
+        noteToKeyMap.clear()
+        pressedKeys.clear()
+    for key in keysToRelease:
         try:
             release(key)
         except Exception:
             pass
-    for t in list(timerList):
+    for t in timersToCancel:
         try:
             t.cancel()
         except Exception:
             pass
-    timerList.clear()
     try:
         for h in list(keyboardHandlers):
             try:

@@ -7,6 +7,8 @@ import sys
 import signal
 import threading
 import argparse
+import atexit
+import tempfile
 import time
 import errno
 
@@ -120,13 +122,15 @@ class App(ctk.CTk):
 
         # WINDOW PROPERTIES
         self.title("nanoMIDIPlayer")
-        self.geometry("600x560")
-        self.resizable(False, False)
+        self.geometry("760x640")
+        self.minsize(640, 560)
+        self.resizable(True, True)
 
         if osName == "Windows":
-            iconPath = os.path.join(os.path.dirname(__file__), "temp_icon.ico")
+            iconPath = os.path.join(tempfile.gettempdir(), f"nanomidi_icon_{os.getpid()}.ico")
             customTheme.iconImage.save(iconPath)
             self.iconbitmap(iconPath)
+            atexit.register(safeDelete, iconPath)
 
         # - VARIABLES --------------------------------------------
         self.currentPage = None
