@@ -27,6 +27,7 @@ logQueue = queue.Queue(maxsize=1)
 logWorkedStarted = False
 logCooldown = 0.05
 hotkeyButtonActive = None
+hotkeyHook = None
 logger = logging.getLogger(__name__)
 
 from pynput import keyboard as pynputKeyboard
@@ -168,6 +169,34 @@ def log(string):
         except Exception as e:
             logger.error(f"logQueue put_nowait error: {e}")
 
+def _getOrCreateConsoleText(consoleLocation):
+    textWidget = getattr(consoleLocation, "_consoleTextWidget", None)
+    if textWidget is not None:
+        try:
+            if textWidget.winfo_exists():
+                return textWidget
+        except Exception:
+            pass
+
+    bgColor = customTheme.activeThemeData["Theme"]["MidiPlayer"]["ConsoleBackground"]
+    fgColor = customTheme.activeThemeData["Theme"]["MidiPlayer"]["TextColor"]
+    textWidget = tk.Text(
+        consoleLocation,
+        bg=bgColor,
+        fg=fgColor,
+        font=customTheme.globalFont12,
+        wrap="word",
+        borderwidth=0,
+        highlightthickness=0,
+        state="disabled",
+        cursor="arrow",
+        padx=4,
+        pady=4,
+    )
+    textWidget.pack(fill="both", expand=True)
+    consoleLocation._consoleTextWidget = textWidget
+    return textWidget
+
 def insertConsoleText(text, ignoreConsoleCheck=False, app=None):
     logger.debug(text)
     app = app or getApp()
@@ -182,7 +211,7 @@ def insertConsoleText(text, ignoreConsoleCheck=False, app=None):
         consoleLocation = MidiToQwertyTab.consoleFrame
     else:
         consoleLocation = MidiPlayerTab.consoleFrame
-    
+
     if app:
         if currentPage == 1:
             maxMessages = getattr(app, "maxDrumPlayerConsoleLog", 14)
@@ -193,48 +222,28 @@ def insertConsoleText(text, ignoreConsoleCheck=False, app=None):
     else:
         maxMessages = 15
 
-    if app and (not hasattr(app, "logLabels") or app.logLabels is None):
-        app.logLabels = []
+    maxLines = max(maxMessages * 2, 40)
 
-    wrappedLines = []
-    for line in text.split("\n"):
-        wrappedLines.extend(
-            textwrap.wrap(line, width=27, break_long_words=True, break_on_hyphens=False)
-        )
-    wrappedText = "\n".join(wrappedLines)
+    def appendText():
+        try:
+            textWidget = _getOrCreateConsoleText(consoleLocation)
+            textWidget.configure(state="normal")
+            if textWidget.index("end-1c") != "1.0":
+                textWidget.insert("end", "\n" + text)
+            else:
+                textWidget.insert("end", text)
 
-    def createLabel():
-        logLabel = tk.Label(
-            consoleLocation,
-            text=wrappedText,
-            fg=customTheme.activeThemeData["Theme"]["MidiPlayer"]["TextColor"],
-            bg=customTheme.activeThemeData["Theme"]["MidiPlayer"]["ConsoleBackground"],
-            font=customTheme.globalFont12,
-            anchor="w",
-            justify="left",
-            wraplength=0,
-        )
-        logLabel.pack(anchor="sw", fill="x")
+            lineCount = int(textWidget.index("end-1c").split(".")[0])
+            if lineCount > maxLines:
+                excess = lineCount - maxLines
+                textWidget.delete("1.0", f"{excess + 1}.0")
 
-        if app:
-            app.logLabels.append(logLabel)
-            if len(app.logLabels) > maxMessages:
-                oldLabel = app.logLabels.pop(0)
-                try:
-                    oldLabel.destroy()
-                except Exception as e:
-                    logger.error(f"destroy oldLabel error: {e}")
+            textWidget.see("end")
+            textWidget.configure(state="disabled")
+        except Exception as e:
+            logger.error(f"insertConsoleText appendText error: {e}")
 
-        if len(consoleLocation.winfo_children()) > 20:
-            for widget in consoleLocation.winfo_children():
-                try:
-                    widget.destroy()
-                except Exception as e:
-                    logger.error(f"destroy widget error: {e}")
-
-        consoleLocation.update_idletasks()
-
-    consoleLocation.after(0, createLabel)
+    consoleLocation.after(0, appendText)
 
 def clearConsole(app=None):
     logger.debug("clearConsole")
@@ -248,14 +257,25 @@ def clearConsole(app=None):
     else:
         consoleLocation = MidiPlayerTab.consoleFrame
 
-    for widget in consoleLocation.winfo_children():
+    def doClear():
         try:
-            widget.destroy()
+            textWidget = getattr(consoleLocation, "_consoleTextWidget", None)
+            if textWidget is not None and textWidget.winfo_exists():
+                textWidget.configure(state="normal")
+                textWidget.delete("1.0", "end")
+                textWidget.configure(state="disabled")
+            else:
+                for widget in consoleLocation.winfo_children():
+                    try:
+                        widget.destroy()
+                    except Exception as e:
+                        logger.error(f"clearConsole destroy widget error: {e}")
         except Exception as e:
-            logger.error(f"clearConsole destroy widget error: {e}")
-    if app and hasattr(app, "logLabels"):
-        app.logLabels.clear()
-    consoleLocation.update_idletasks()
+            logger.error(f"clearConsole error: {e}")
+        if app and hasattr(app, "logLabels"):
+            app.logLabels.clear()
+
+    consoleLocation.after(0, doClear)
 
 def tabBind(tab):
     logger.info(f"tabBind: {tab}")
@@ -302,13 +322,69 @@ def tabBind(tab):
             midiPlayerFunctions.unbindControls()
             drumsMacroFunctions.unbindControls()
 
+_TK_KEYSYM_MAP = {
+    "return": "enter",
+    "kp_enter": "enter",
+    "backspace": "backspace",
+    "tab": "tab",
+    "space": "space",
+    "prior": "page up",
+    "next": "page down",
+    "minus": "-",
+    "equal": "=",
+    "bracketleft": "[",
+    "bracketright": "]",
+    "semicolon": ";",
+    "apostrophe": "'",
+    "comma": ",",
+    "period": ".",
+    "slash": "/",
+    "backslash": "\\",
+    "grave": "`",
+    "shift_l": "shift",
+    "shift_r": "shift",
+    "control_l": "ctrl",
+    "control_r": "ctrl",
+    "alt_l": "alt",
+    "alt_r": "alt",
+    "kp_add": "+",
+    "kp_subtract": "-",
+    "kp_multiply": "*",
+    "kp_divide": "/",
+}
+
+def _normalizeTkKeysym(event):
+    keysym = (getattr(event, "keysym", "") or "").lower()
+    if not keysym or keysym == "??":
+        char = (getattr(event, "char", "") or "").strip().lower()
+        return char
+    if keysym == "escape":
+        return "esc"
+    if keysym in _TK_KEYSYM_MAP:
+        return _TK_KEYSYM_MAP[keysym]
+    if keysym.startswith("kp_") and len(keysym) == 4 and keysym[3].isdigit():
+        return keysym[3]
+    return keysym
+
 def setHotkey(keyType):
     logger.info(f"setHotkey: {keyType}")
     from modules.functions import midiPlayerFunctions
     from modules.functions import drumsMacroFunctions
     global hotkeyButtonActive, hotkeyHook
+
+    app = getApp()
+    if app is None:
+        return
+
+    # Cancel any previous pending capture cleanly
+    if hotkeyHook is not None:
+        try:
+            app.unbind_all("<KeyPress>")
+        except Exception:
+            pass
+        hotkeyHook = None
+
     hotkeyButtonActive = keyType
-    hotkeyHook = None
 
     buttons = {
         'play': [MidiPlayerTab.playHotkeyButton, DrumsMacroTab.playHotkeyButton, SettingsTab.playHotkeyButton],
@@ -318,87 +394,84 @@ def setHotkey(keyType):
         'slowdown': [MidiPlayerTab.slowHotkeyButton, DrumsMacroTab.slowHotkeyButton, SettingsTab.slowHotkeyButton]
     }
 
-    oldHotkey = configuration.configData["hotkeys"][keyType]
+    defaults = {'play': 'f1', 'pause': 'f2', 'stop': 'f3', 'speedup': 'f4', 'slowdown': 'f5'}
+    oldHotkey = (configuration.configData["hotkeys"].get(keyType) or defaults.get(keyType, 'f1')).lower()
+
     midiPlayerFunctions.unbindControls()
     drumsMacroFunctions.unbindControls()
+
+    def safeConfigure(btn, **kwargs):
+        try:
+            if btn and btn.winfo_exists():
+                btn.configure(**kwargs)
+        except Exception:
+            pass
 
     for btnType, btnList in buttons.items():
         for btn in btnList:
             if btnType == keyType:
-                btn.configure(text="...")
+                safeConfigure(btn, text="...")
             else:
-                btn.configure(state="disabled")
+                safeConfigure(btn, state="disabled")
 
     def resetButtons():
         for btnList in buttons.values():
             for btn in btnList:
-                btn.configure(state="normal")
+                safeConfigure(btn, state="normal")
 
-    def finishHotkey(newHotkey):
-        currentHotkeys = {k: v for k, v in configuration.configData["hotkeys"].items() if k != keyType}
-        if newHotkey in currentHotkeys.values():
-            for btn in buttons[keyType]:
-                btn.configure(text=oldHotkey.upper(), state="normal")
-            configuration.configData["hotkeys"][keyType] = oldHotkey
-            configuration.configData.save()
-            conflictAction = [k for k, v in currentHotkeys.items() if v == newHotkey][0]
-            tkinter.messagebox.showinfo(title="Keybind Conflict", message=f"This keybind is in use!\n{conflictAction}: {newHotkey}", icon='warning')
-        else:
-            for btn in buttons[keyType]:
-                btn.configure(text=newHotkey.upper(), state="normal")
-            configuration.configData["hotkeys"][keyType] = newHotkey
-            configuration.configData.save()
-
+    def finishHotkey(rawHotkey):
         global hotkeyButtonActive, hotkeyHook
-        if osName == "Windows" and hotkeyHook:
-            keyboard.unhook(hotkeyHook)
+        newHotkey = (rawHotkey or "").strip().lower()
+
+        if not newHotkey or newHotkey == "esc":
+            for btn in buttons[keyType]:
+                safeConfigure(btn, text=oldHotkey.upper(), state="normal")
+        else:
+            currentHotkeys = {
+                k: (v or "").strip().lower()
+                for k, v in configuration.configData["hotkeys"].items()
+                if k != keyType
+            }
+            conflictAction = next((k for k, v in currentHotkeys.items() if v == newHotkey), None)
+            if conflictAction is not None:
+                for btn in buttons[keyType]:
+                    safeConfigure(btn, text=oldHotkey.upper(), state="normal")
+                configuration.configData["hotkeys"][keyType] = oldHotkey
+                configuration.configData.save()
+                tkinter.messagebox.showinfo(
+                    title="Keybind Conflict",
+                    message=f"This keybind is already in use!\n{conflictAction}: {newHotkey.upper()}",
+                    icon='warning'
+                )
+            else:
+                for btn in buttons[keyType]:
+                    safeConfigure(btn, text=newHotkey.upper(), state="normal")
+                configuration.configData["hotkeys"][keyType] = newHotkey
+                configuration.configData.save()
+
         hotkeyButtonActive = None
         resetButtons()
 
-        app = getApp()
         if app.currentPage == 0:
             midiPlayerFunctions.bindControls()
         elif app.currentPage == 1:
             drumsMacroFunctions.bindControls()
 
-    def onKeyPressWindows(event):
-        if hotkeyButtonActive:
-            finishHotkey(event.name)
+    def onTkKeyPress(event):
+        global hotkeyHook
+        if not hotkeyButtonActive:
+            return
+        hotkeyHook = None
+        try:
+            app.unbind_all("<KeyPress>")
+        except Exception:
+            pass
+        keyName = _normalizeTkKeysym(event)
+        finishHotkey(keyName)
+        return "break"
 
-    def onKeyPressShared(keyName):
-        if hotkeyButtonActive:
-            finishHotkey(keyName.lower())
-
-    if osName == "Windows":
-        hotkeyHook = keyboard.on_press(onKeyPressWindows)
-    else:
-        activeHotkeys.clear()
-        supportedKeys = [
-            "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "F13", "F14", "F15",
-            "1", "2", "3", "4", "5", "6", "7", "8", "9", "0",
-
-            "-", "=", "BACKSPACE", "`", "TAB", "[", "]", "ENTER", ";", "'", "\\", ",", ".", "/", 
-            "LEFT SHIFT", "RIGHT SHIFT", "LEFT CTRL", "RIGHT CTRL", "CMD", 
-            "LEFT ALT", "RIGHT ALT", "INSERT", "HOME", "PAGE_UP", "DELETE", "END", "PAGE_DOWN",
-
-            "Q", "W", "E", "R", "T", "Y", "U", "I", "O", "P",
-            "A", "S", "D", "F", "G", "H", "J", "K", "L",
-            "Z", "X", "C", "V", "B", "N", "M",
-
-            "NUMPAD1", "NUMPAD2", "NUMPAD3", "NUMPAD4", "NUMPAD5", 
-            "NUMPAD6", "NUMPAD7", "NUMPAD8", "NUMPAD9",
-            "NUMPAD*", "NUMPAD/", "NUMPAD.", "NUMPAD+", "NUMPAD-",
-
-            "LEFT", "DOWN", "UP", "RIGHT",
-
-            "CAPSLOCK",
-            "NUMLOCK",
-            "SCROLLLOCK",
-        ]
-
-        for key in supportedKeys:
-            activeHotkeys[key] = lambda k=key: onKeyPressShared(k)
-        startGlobalListener()
+    app.focus_force()
+    hotkeyHook = app.bind_all("<KeyPress>", onTkKeyPress)
 
 def refreshOutputDevices():
     logger.debug("refreshOutputDevices")

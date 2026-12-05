@@ -92,7 +92,6 @@ def switch88Keys():
 def selectFile():
     logger.info("selectFile called")
     try:
-        MidiPlayerTab.filePathEntry.set("")
         unbindControls()
         stopPlayback()
         MidiPlayerTab.timelineIndicator.configure(text="0:00:00 / 0:00:00")
@@ -101,33 +100,54 @@ def selectFile():
         filePath = filedialog.askopenfilename(filetypes=[("MIDI files", "*.mid"), ("MIDI files", "*.midi")])
         logger.debug(f"filePath selected: {filePath}")
         if filePath:
-            currentVAL = list(MidiPlayerTab.filePathEntry.cget("values"))
-            if filePath not in currentVAL:
-                currentVAL.append(filePath)
-                MidiPlayerTab.filePathEntry.configure(values=currentVAL)
-
-            MidiPlayerTab.filePathEntry.set(filePath)
-            midiFile = MidiFile(filePath, clip=True)
-
-            time = midiFile.length
-            timelineText = (
-                f"0:00:00 / {str(datetime.timedelta(seconds=int(time)))}"
-                if configuration.configData['appUI']['timestamp']
-                else f"X:XX:XX / {str(datetime.timedelta(seconds=int(time)))}"
-            )
-            MidiPlayerTab.timelineIndicator.configure(text=timelineText)
-
-            configuration.configData['midiPlayer']['currentFile'] = filePath
-
-            if 'midiList' not in configuration.configData['midiPlayer']:
-                configuration.configData['midiPlayer']['midiList'] = []
-            if filePath not in configuration.configData['midiPlayer']['midiList']:
-                configuration.configData['midiPlayer']['midiList'].append(filePath)
-            configuration.configData.save()
-
-            bindControls()
+            addAndSelectMidi(filePath)
     except Exception as e:
         logger.exception(f"selectFile error: {e}")
+
+def addAndSelectMidi(filePath):
+    """Add a MIDI file to the library, persist it, select it, and update the timeline."""
+    if not filePath or not os.path.exists(filePath):
+        return
+    try:
+        currentVAL = list(MidiPlayerTab.filePathEntry.cget("values"))
+        if filePath not in currentVAL:
+            currentVAL.append(filePath)
+            MidiPlayerTab.filePathEntry.configure(values=currentVAL)
+
+        MidiPlayerTab.filePathEntry.set(filePath)
+        midiFile = MidiFile(filePath, clip=True)
+
+        totalTime = midiFile.length
+        timelineText = (
+            f"0:00:00 / {str(datetime.timedelta(seconds=int(totalTime)))}"
+            if configuration.configData['appUI']['timestamp']
+            else f"X:XX:XX / {str(datetime.timedelta(seconds=int(totalTime)))}"
+        )
+        MidiPlayerTab.timelineIndicator.configure(text=timelineText)
+
+        configuration.configData['midiPlayer']['currentFile'] = filePath
+
+        if 'midiList' not in configuration.configData['midiPlayer']:
+            configuration.configData['midiPlayer']['midiList'] = []
+        if filePath not in configuration.configData['midiPlayer']['midiList']:
+            configuration.configData['midiPlayer']['midiList'].append(filePath)
+        configuration.configData.save()
+
+        bindControls()
+    except Exception as e:
+        logger.exception(f"addAndSelectMidi error: {e}")
+
+def importQwertySheet(sheetText, title="qwerty_sheet", bpm=120):
+    """Convert a QWERTY text sheet (e.g. from playpianosheets.com) to .mid and load it."""
+    from modules.midiHandler import sheetParser
+    downloadFolder = os.path.join(configuration.baseDirectory, "Midis")
+    os.makedirs(downloadFolder, exist_ok=True)
+    safeName = sheetParser.sanitize_filename(title)
+    outputPath = os.path.join(downloadFolder, f"{safeName}.mid")
+    sheetParser.convert_sheet_to_midi(sheetText, outputPath, bpm=bpm)
+    addAndSelectMidi(outputPath)
+    mainFunctions.insertConsoleText(f"Sheet imported: {safeName}.mid ({bpm} BPM)", True)
+    return outputPath
 
 def loadSavedFile():
     logger.info("loadSavedFile called")
@@ -219,8 +239,8 @@ def bindControls():
             midiHandler.keyboardHandlers.append(keyboard.on_press_key(playKey.lower(), lambda e: startPlayback()))
             midiHandler.keyboardHandlers.append(keyboard.on_press_key(pauseKey.lower(), lambda e: pausePlayback()))
             midiHandler.keyboardHandlers.append(keyboard.on_press_key(stopKey.lower(), lambda e: stopPlayback()))
-            midiHandler.keyboardHandlers.append(keyboard.on_press_key(speedUpKey.lower(), lambda e: decreaseSpeed()))
-            midiHandler.keyboardHandlers.append(keyboard.on_press_key(slowDownKey.lower(), lambda e: increaseSpeed()))
+            midiHandler.keyboardHandlers.append(keyboard.on_press_key(speedUpKey.lower(), lambda e: increaseSpeed()))
+            midiHandler.keyboardHandlers.append(keyboard.on_press_key(slowDownKey.lower(), lambda e: decreaseSpeed()))
         else:
             from modules.functions import mainFunctions
             mainFunctions.activeHotkeys.clear()
@@ -228,8 +248,8 @@ def bindControls():
                 playKey: startPlayback,
                 pauseKey: pausePlayback,
                 stopKey: stopPlayback,
-                speedUpKey: decreaseSpeed,
-                slowDownKey: increaseSpeed
+                speedUpKey: increaseSpeed,
+                slowDownKey: decreaseSpeed
             })
             mainFunctions.startGlobalListener()
     except Exception as e:

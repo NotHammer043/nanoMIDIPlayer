@@ -243,21 +243,9 @@ def downloadMidi(url):
         with open(filepath, "wb") as f:
             f.write(response.content)
 
-        currentValues = list(MidiPlayerTab.filePathEntry.cget("values"))
-        if filepath not in currentValues:
-            currentValues.append(filepath)
-            MidiPlayerTab.filePathEntry.configure(values=currentValues)
-        MidiPlayerTab.filePathEntry.set(filepath)
-        
+        from modules.functions import midiPlayerFunctions
+        midiPlayerFunctions.addAndSelectMidi(filepath)
         app.showFrame("midi")
-        midiFile = MidiFile(filepath, clip=True)
-        totalTime = midiFile.length
-        timelineText = (
-            f"0:00:00 / {str(datetime.timedelta(seconds=int(totalTime)))}"
-            if configuration.configData['appUI']['timestamp']
-            else f"X:XX:XX / {str(datetime.timedelta(seconds=int(totalTime)))}"
-        )
-        MidiPlayerTab.timelineIndicator.configure(text=timelineText)
 
         threading.Thread(target=mainFunctions.log, args=("Downloaded MIDI File:",)).start()
         threading.Thread(target=mainFunctions.log, args=(filepath,)).start()
