@@ -27,6 +27,7 @@ logQueue = queue.Queue(maxsize=1)
 logWorkedStarted = False
 logCooldown = 0.05
 hotkeyButtonActive = None
+hotkeyHook = None
 logger = logging.getLogger(__name__)
 
 from pynput import keyboard as pynputKeyboard
@@ -378,7 +379,7 @@ def setHotkey(keyType):
     # Cancel any previous pending capture cleanly
     if hotkeyHook is not None:
         try:
-            app.unbind("<KeyPress>", hotkeyHook)
+            app.unbind_all("<KeyPress>")
         except Exception:
             pass
         hotkeyHook = None
@@ -460,19 +461,17 @@ def setHotkey(keyType):
         global hotkeyHook
         if not hotkeyButtonActive:
             return
-        bindId = hotkeyHook
         hotkeyHook = None
-        if bindId is not None:
-            try:
-                app.unbind("<KeyPress>", bindId)
-            except Exception:
-                pass
+        try:
+            app.unbind_all("<KeyPress>")
+        except Exception:
+            pass
         keyName = _normalizeTkKeysym(event)
         finishHotkey(keyName)
         return "break"
 
     app.focus_force()
-    hotkeyHook = app.bind("<KeyPress>", onTkKeyPress)
+    hotkeyHook = app.bind_all("<KeyPress>", onTkKeyPress)
 
 def refreshOutputDevices():
     logger.debug("refreshOutputDevices")
